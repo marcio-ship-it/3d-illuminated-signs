@@ -13,6 +13,7 @@ import {
   type DownstreamAdapterConfig,
 } from "@/lib/lead-intake-contract";
 import { readQaSession } from "@/lib/qa-session";
+import { isSalesPitch } from "@/lib/sales-pitch.mjs";
 
 const SOURCE_SITE = "3dilluminatedsigns.com.au";
 const BUSINESS_UNIT = "3d_illuminated_signs";
@@ -159,6 +160,46 @@ async function insertPlatinumQuoteRequest(payload: Record<string, unknown>, subm
   } catch (error) {
     const recovered = await findQuoteRequest(submissionReference);
     return recovered.ok ? recovered : { ok: false, error: fetchErrorCode(error, "supabase_insert") };
+  }
+}
+
+// The shared review table for held enquiries. Nothing is emailed or sent to the
+// CRM from here, and staff can still open the message in the admin queue.
+async function storeHeldSalesPitch(enquiry: {
+  name: string;
+  email: string;
+  phone: string;
+  company: string;
+  service: string;
+  message: string;
+}): Promise<boolean> {
+  const config = supabaseConfig();
+  if (!config.configured) return false;
+  try {
+    const response = await fetchWithTimeout(
+      `${config.url}/rest/v1/ps_mirror_form_submissions`,
+      {
+        method: "POST",
+        headers: { ...supabaseHeaders(config.serviceRoleKey), Prefer: "return=minimal" },
+        body: JSON.stringify({
+          ...enquiry,
+          company: enquiry.company || null,
+          lead_submission_id: randomUUID(),
+          source_host: SOURCE_SITE,
+          quarantined: true,
+          spam_score: 6,
+          spam_reasons: ["unsolicited_sales_pitch"],
+          suspected_bot: false,
+          email_sent: false,
+          ack_sent: false,
+        }),
+        cache: "no-store",
+      },
+      SUPABASE_TIMEOUT_MS,
+    );
+    return response.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -403,6 +444,18 @@ export async function POST(req: NextRequest) {
           "X-QA-Mode": "dry-run",
         },
       },
+    );
+  }
+
+  // A quote_requests row triggers email and CRM work, so hold clear pitches first.
+  if (isSalesPitch(message)) {
+    if (!(await storeHeldSalesPitch({ name, email, phone, company, service, message }))) {
+      console.error("[3d contact] Held enquiry could not be stored", reference);
+      return NextResponse.json({ error: "We could not submit your enquiry. Please call 1300 448 608." }, { status: 503 });
+    }
+    return NextResponse.json(
+      { error: "Please describe what you need us to make, print or quote in the project details." },
+      { status: 422 },
     );
   }
 
